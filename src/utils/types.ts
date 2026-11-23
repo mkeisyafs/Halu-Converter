@@ -90,3 +90,31 @@ export interface CharacterData {
     escape_output?: boolean;
     asset_count?: number;
 }
+
+export interface RagAssetMetadata {
+    key: string;
+    value: string;
+    extension: string;
+}
+
+export type RagCardPayload = Omit<
+    CharacterData,
+    'additional_assets' | 'character_image_base64'
+> & {
+    character_name: string;
+    additional_assets?: RagAssetMetadata[];
+};
+
+export interface RagBatchItem {
+    name: string;
+    original_filename: string;
+    card: RagCardPayload;
+}
+
+export interface RagBatchBundle {
+    format: 'skizoai-rag-batch';
+    version: 1;
+    generated_at: string;
+    source: 'halu-converter';
+    cards: RagBatchItem[];
+}

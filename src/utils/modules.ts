@@ -17,7 +17,10 @@ export interface RisuModule {
   mcp?: { url: string };
 }
 
-export function readModule(data: Uint8Array): RisuModule | null {
+export function readModule(
+  data: Uint8Array,
+  options?: { skipAssets?: boolean }
+): RisuModule | null {
   try {
     let pos = 0;
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -56,6 +59,10 @@ export function readModule(data: Uint8Array): RisuModule | null {
 
     const module = main.module;
     module.assets = module.assets || [];
+
+    if (options?.skipAssets) {
+      return module;
+    }
 
     let i = 0;
     while (pos < data.byteLength) {

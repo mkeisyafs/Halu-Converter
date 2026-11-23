@@ -9,8 +9,18 @@
  *   - Includes CBS → Template conversion
  *   - Full risu- → skizo- conversion
  */
-import { Unzip, UnzipInflate, decompressSync } from 'fflate';
-import type { CharacterData, ExtractedAsset, RegexScript, LoreEntry, TriggerScript, TriggerCondition, TriggerEffect } from './types';
+import { Unzip, UnzipInflate, decompressSync, unzipSync } from 'fflate';
+import type {
+    CharacterData,
+    ExtractedAsset,
+    RegexScript,
+    LoreEntry,
+    TriggerScript,
+    TriggerCondition,
+    TriggerEffect,
+    RagAssetMetadata,
+    RagCardPayload,
+} from './types';
 import { readModule } from './modules';
 import { convertCBStoTemplate, convertCBSInLuaCode } from './cbsConverter';
 
@@ -81,11 +91,11 @@ function mapLoreEntry(entry: any, index: number): LoreEntry {
         activation_keys: Array.isArray(entry.keys)
             ? entry.keys.join(', ')
             : entry.key || '',
-        insertion_order: entry.insertion_order ?? entry.order ?? 100,
+        insertion_order: entry.insertion_order ?? entry.order ?? entry.insertorder ?? 100,
         prompt: convertCBStoTemplate(entry.content || entry.entry || ''),
-        always_active: entry.constant ?? entry.always_active ?? false,
+        always_active: entry.constant ?? entry.always_active ?? entry.alwaysActive ?? false,
         selective: entry.selective ?? false,
-        use_regex: entry.use_regex ?? false,
+        use_regex: entry.use_regex ?? entry.useRegex ?? false,
         token_count: entry.tokens ?? 0,
     };
 }
@@ -856,4 +866,684 @@ export async function parseCharacterFile(file: File): Promise<CharacterData | nu
     if (fileName.endsWith('.charx')) return parseCharacterCHARX(file);
     if (file.type === 'application/json' || fileName.endsWith('.json')) return parseCharacterJSON(file);
     return parseCharacterPNG(file);
+}
+
+// ─── Asset-Free RAG Parsers ───
+
+const MAX_RAG_ASSETS = 300;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractExt(name: string): string {
+    const base = name.split('/').pop() || name;
+    const dot = base.lastIndexOf('.');
+    if (dot <= 0 || dot === base.length - 1) return '';
+    return base.slice(dot + 1).toLowerCase();
+}
+
+function extFromMime(mimeType: string | undefined): string {
+    if (!mimeType || !mimeType.includes('/')) return '';
+    const sub = mimeType.split('/')[1]?.toLowerCase() || '';
+    if (sub === 'jpeg') return 'jpg';
+    if (sub === 'svg+xml') return 'svg';
+    if (sub === 'mpeg') return 'mp3';
+    if (sub === 'octet-stream') return '';
+    return sub;
+}
+
+function stripAssetRefPrefix(ref: string): string {
+    let clean = ref.trim();
+    if (clean.startsWith('__asset:')) clean = clean.slice('__asset:'.length);
+    if (clean.startsWith('embeded://')) clean = clean.slice('embeded://'.length);
+    return clean;
+}
+
+function extractAssetMetadataFromRawCard(
+    cardData: unknown,
+    zipAssetNames: string[],
+    moduleAssets: [string, string, string][]
+): RagAssetMetadata[] {
+    const byFull = new Map<string, string>();
+    const byStem = new Map<string, string>();
+
+    for (const fullPath of zipAssetNames) {
+        const shortName = fullPath.split('/').pop() || fullPath;
+        const ext = extractExt(shortName);
+        if (!ext) continue;
+        byFull.set(shortName.toLowerCase(), ext);
+        const stem = shortName.replace(/\.[^.]+$/, '').toLowerCase();
+        if (stem && !byStem.has(stem)) byStem.set(stem, ext);
+    }
+
+    const resolveZipExt = (ref: string): string => {
+        const stripped = stripAssetRefPrefix(ref);
+        const base = (stripped.split('/').pop() || stripped).toLowerCase();
+        const direct = extractExt(base);
+        if (direct) return direct;
+        const stem = base.replace(/\.[^.]+$/, '');
+        return byFull.get(base) || byStem.get(stem) || '';
+    };
+
+    const result: RagAssetMetadata[] = [];
+    const seen = new Set<string>();
+
+    const pushAsset = (rawKey: string, rawExt?: string) => {
+        const key = rawKey.trim();
+        if (!key || result.length >= MAX_RAG_ASSETS) return;
+        const dedupeKey = key.toLowerCase();
+        if (seen.has(dedupeKey)) return;
+        seen.add(dedupeKey);
+        const ext = (rawExt || '').replace(/^\./, '').trim().toLowerCase() || extractExt(key);
+        result.push({ key, value: key, extension: ext });
+    };
+
+    const root = isPlainRecord(cardData) ? cardData : {};
+    const data = isPlainRecord(root.data) ? root.data : root;
+    const dataExt = isPlainRecord(data.extensions) ? data.extensions : {};
+    const rootExt = isPlainRecord(root.extensions) ? root.extensions : {};
+    const risuaiData = isPlainRecord(dataExt.risuai) ? dataExt.risuai : {};
+    const risuaiRoot = isPlainRecord(rootExt.risuai) ? rootExt.risuai : {};
+
+    const v2Lists = [risuaiData.additionalAssets, risuaiRoot.additionalAssets];
+    for (const list of v2Lists) {
+        if (!Array.isArray(list)) continue;
+        for (const entry of list) {
+            if (!Array.isArray(entry) || entry.length < 1) continue;
+            const descriptiveName = typeof entry[0] === 'string' ? entry[0].trim() : '';
+            const ref = typeof entry[1] === 'string' ? entry[1].trim() : '';
+            const explicitExt = typeof entry[2] === 'string' ? entry[2].trim() : '';
+            const label =
+                descriptiveName ||
+                (ref && !ref.startsWith('data:') ? stripAssetRefPrefix(ref).split('/').pop() || '' : '');
+            if (!label) continue;
+            const resolvedExt =
+                explicitExt ||
+                (ref && !ref.startsWith('data:') ? resolveZipExt(ref) : '') ||
+                extractExt(label);
+            pushAsset(label, resolvedExt);
+        }
+    }
+
+    if (Array.isArray(data.assets)) {
+        for (const item of data.assets) {
+            if (!isPlainRecord(item)) continue;
+            if (item.type === 'regex') continue;
+            const uri = typeof item.uri === 'string' ? item.uri.trim() : '';
+            const name = typeof item.name === 'string' ? item.name.trim() : '';
+            const explicitExt = typeof item.ext === 'string' ? item.ext.trim() : '';
+            const label =
+                name ||
+                (uri && !uri.startsWith('data:') && uri !== 'ccdefault:'
+                    ? stripAssetRefPrefix(uri).split('/').pop() || ''
+                    : '');
+            if (!label) continue;
+            const resolvedExt =
+                explicitExt ||
+                (uri && !uri.startsWith('data:') && uri !== 'ccdefault:' ? resolveZipExt(uri) : '') ||
+                extractExt(label);
+            pushAsset(label, resolvedExt);
+        }
+    }
+
+    for (const modAsset of moduleAssets) {
+        const assetId = typeof modAsset[0] === 'string' ? modAsset[0].trim() : '';
+        const filename = typeof modAsset[2] === 'string' ? modAsset[2].trim() : '';
+        const label = filename || assetId;
+        if (!label) continue;
+        pushAsset(label, extractExt(filename) || extractExt(label));
+    }
+
+    for (const fullPath of zipAssetNames) {
+        const shortName = fullPath.split('/').pop() || fullPath;
+        pushAsset(shortName, extractExt(shortName));
+    }
+
+    return result;
+}
+
+function toRagCardPayload(
+    characterData: CharacterData,
+    metadataAssets: RagAssetMetadata[]
+): RagCardPayload {
+    const mergedMeta: RagAssetMetadata[] = [];
+    const seen = new Set<string>();
+
+    const addMeta = (key: string, value: string, extension: string) => {
+        const cleanKey = key.trim();
+        if (!cleanKey || mergedMeta.length >= MAX_RAG_ASSETS) return;
+        const dedupe = cleanKey.toLowerCase();
+        if (seen.has(dedupe)) return;
+        seen.add(dedupe);
+        mergedMeta.push({
+            key: cleanKey,
+            value: value.trim() || cleanKey,
+            extension: extension.replace(/^\./, '').trim().toLowerCase() || extractExt(cleanKey),
+        });
+    };
+
+    for (const item of metadataAssets) {
+        addMeta(item.key, item.value, item.extension);
+    }
+
+    if (Array.isArray(characterData.additional_assets)) {
+        for (const asset of characterData.additional_assets) {
+            if (!asset?.value || asset.value.startsWith('data:')) continue;
+            addMeta(asset.value, asset.value, extFromMime(asset.mimeType) || extractExt(asset.value));
+        }
+    }
+
+    const base: Omit<CharacterData, 'additional_assets' | 'character_image_base64'> = {
+        name: characterData.name,
+        bio_character: characterData.bio_character,
+        personality: characterData.personality,
+        scenario: characterData.scenario,
+        initial_message: characterData.initial_message,
+        message_example: characterData.message_example,
+        ...(characterData.alternate_greetings !== undefined
+            ? { alternate_greetings: characterData.alternate_greetings }
+            : {}),
+        ...(characterData.background_embedding !== undefined
+            ? { background_embedding: characterData.background_embedding }
+            : {}),
+        ...(characterData.global_note_replacement !== undefined
+            ? { global_note_replacement: characterData.global_note_replacement }
+            : {}),
+        ...(characterData.regex_scripts !== undefined
+            ? { regex_scripts: characterData.regex_scripts }
+            : {}),
+        ...(characterData.lore_entries !== undefined
+            ? { lore_entries: characterData.lore_entries }
+            : {}),
+        ...(characterData.default_variables !== undefined
+            ? { default_variables: characterData.default_variables }
+            : {}),
+        ...(characterData.trigger_scripts !== undefined
+            ? { trigger_scripts: characterData.trigger_scripts }
+            : {}),
+        ...(characterData.creator !== undefined ? { creator: characterData.creator } : {}),
+        ...(characterData.character_version !== undefined
+            ? { character_version: characterData.character_version }
+            : {}),
+        ...(characterData.nickname !== undefined ? { nickname: characterData.nickname } : {}),
+        ...(characterData.depth_prompt_depth !== undefined
+            ? { depth_prompt_depth: characterData.depth_prompt_depth }
+            : {}),
+        ...(characterData.depth_prompt_text !== undefined
+            ? { depth_prompt_text: characterData.depth_prompt_text }
+            : {}),
+        ...(characterData.translator_note !== undefined
+            ? { translator_note: characterData.translator_note }
+            : {}),
+        ...(characterData.system_prompt !== undefined
+            ? { system_prompt: characterData.system_prompt }
+            : {}),
+        ...(characterData.additional_text !== undefined
+            ? { additional_text: characterData.additional_text }
+            : {}),
+        ...(characterData.low_level_access !== undefined
+            ? { low_level_access: characterData.low_level_access }
+            : {}),
+        ...(characterData.hide_chat_icon !== undefined
+            ? { hide_chat_icon: characterData.hide_chat_icon }
+            : {}),
+        ...(characterData.utility_bot !== undefined
+            ? { utility_bot: characterData.utility_bot }
+            : {}),
+        ...(characterData.escape_output !== undefined
+            ? { escape_output: characterData.escape_output }
+            : {}),
+    };
+
+    return {
+        ...base,
+        character_name: characterData.name || 'Unnamed character',
+        ...(mergedMeta.length > 0 ? { additional_assets: mergedMeta } : {}),
+    };
+}
+
+function isCardJsonEntry(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower === 'card.json' || lower.endsWith('/card.json');
+}
+
+function isModuleRisumEntry(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower === 'module.risum' || lower.endsWith('/module.risum');
+}
+
+function isSupportedAssetPath(name: string): boolean {
+    const lower = name.toLowerCase();
+    if (lower.endsWith('/') || lower.endsWith('.json')) return false;
+    return SUPPORTED_ASSET_EXTS.has(getFileExtension(name));
+}
+
+async function extractCharXMetaOnly(file: File | Blob): Promise<{
+    cardJsonText: string | null;
+    moduleData: Uint8Array | null;
+    zipAssetNames: string[];
+}> {
+    const buffer = await file.arrayBuffer();
+    const data = new Uint8Array(buffer);
+    const zipAssetNames: string[] = [];
+
+    try {
+        const extracted = unzipSync(data, {
+            filter: (info) => {
+                if (isCardJsonEntry(info.name) || isModuleRisumEntry(info.name)) {
+                    return true;
+                }
+                if (isSupportedAssetPath(info.name)) {
+                    zipAssetNames.push(info.name);
+                }
+                return false;
+            },
+        });
+
+        let cardBytes: Uint8Array | undefined = extracted['card.json'];
+        let moduleBytes: Uint8Array | undefined = extracted['module.risum'];
+
+        if (!cardBytes || !moduleBytes) {
+            for (const [entryName, bytes] of Object.entries(extracted)) {
+                if (!cardBytes && isCardJsonEntry(entryName)) cardBytes = bytes;
+                if (!moduleBytes && isModuleRisumEntry(entryName)) moduleBytes = bytes;
+            }
+        }
+
+        return {
+            cardJsonText: cardBytes ? new TextDecoder().decode(cardBytes) : null,
+            moduleData: moduleBytes ?? null,
+            zipAssetNames,
+        };
+    } catch {
+        // Streaming fallback for archives where Central Directory unzipSync fails (e.g. polyglot wrappers).
+        zipAssetNames.length = 0;
+        let cardJsonText: string | null = null;
+        let moduleData: Uint8Array | null = null;
+
+        await new Promise<void>((resolve, reject) => {
+            try {
+                const fileChunks = new Map<string, Uint8Array[]>();
+                const unzip = new Unzip();
+                unzip.register(UnzipInflate);
+
+                unzip.onfile = (stream) => {
+                    const fileName = stream.name;
+                    const wantCard = isCardJsonEntry(fileName);
+                    const wantModule = isModuleRisumEntry(fileName);
+
+                    if (!wantCard && !wantModule) {
+                        if (isSupportedAssetPath(fileName)) {
+                            zipAssetNames.push(fileName);
+                        }
+                        // Drain skipped entries with a no-op handler so fflate does not buffer chunks in memory.
+                        stream.ondata = () => {};
+                        stream.start();
+                        return;
+                    }
+
+                    fileChunks.set(fileName, []);
+                    stream.ondata = (_err, chunk, final) => {
+                        if (chunk && chunk.length > 0) {
+                            fileChunks.get(fileName)?.push(chunk);
+                        }
+                        if (final) {
+                            const chunks = fileChunks.get(fileName) || [];
+                            const total = chunks.reduce((sum, c) => sum + c.length, 0);
+                            const combined = new Uint8Array(total);
+                            let offset = 0;
+                            for (const c of chunks) {
+                                combined.set(c, offset);
+                                offset += c.length;
+                            }
+                            fileChunks.delete(fileName);
+
+                            if (wantCard) {
+                                cardJsonText = new TextDecoder().decode(combined);
+                            } else if (wantModule) {
+                                moduleData = combined;
+                            }
+                        }
+                    };
+                    stream.start();
+                };
+
+                const CHUNK_SIZE = 65536;
+                for (let i = 0; i < data.length; i += CHUNK_SIZE) {
+                    const end = Math.min(i + CHUNK_SIZE, data.length);
+                    unzip.push(data.subarray(i, end), end === data.length);
+                }
+                resolve();
+            } catch (err) {
+                reject(err);
+            }
+        });
+
+        return { cardJsonText, moduleData, zipAssetNames };
+    }
+}
+
+function mergeModuleIntoCardData(
+    cardData: Record<string, unknown>,
+    moduleData: Uint8Array,
+    skipAssets: boolean
+): [string, string, string][] {
+    const mod = readModule(moduleData, { skipAssets });
+    if (!mod) return [];
+
+    const dataObj = isPlainRecord(cardData.data)
+        ? cardData.data
+        : ((cardData.data = {}) as Record<string, unknown>);
+    const extensions = isPlainRecord(dataObj.extensions)
+        ? dataObj.extensions
+        : ((dataObj.extensions = {}) as Record<string, unknown>);
+    const risuai = isPlainRecord(extensions.risuai)
+        ? extensions.risuai
+        : ((extensions.risuai = {}) as Record<string, unknown>);
+
+    if (Array.isArray(mod.regex) && mod.regex.length > 0) {
+        const existing = Array.isArray(risuai.customScripts) ? risuai.customScripts : [];
+        risuai.customScripts = [...existing, ...mod.regex];
+    }
+
+    if (Array.isArray(mod.trigger) && mod.trigger.length > 0) {
+        const existing = Array.isArray(risuai.triggerscript) ? risuai.triggerscript : [];
+        risuai.triggerscript = [...existing, ...mod.trigger];
+    }
+
+    if (mod.backgroundEmbedding) {
+        const existingBg = typeof risuai.backgroundHTML === 'string' ? risuai.backgroundHTML : '';
+        risuai.backgroundHTML = existingBg
+            ? `${existingBg}\n${mod.backgroundEmbedding}`
+            : mod.backgroundEmbedding;
+    }
+
+    if (Array.isArray(mod.lorebook) && mod.lorebook.length > 0) {
+        const book = isPlainRecord(dataObj.character_book)
+            ? dataObj.character_book
+            : ((dataObj.character_book = {}) as Record<string, unknown>);
+        const existingEntries = Array.isArray(book.entries)
+            ? book.entries
+            : isPlainRecord(book.entries)
+              ? Object.values(book.entries)
+              : [];
+        book.entries = [...existingEntries, ...mod.lorebook];
+    }
+
+    return mod.assets || [];
+}
+
+export async function parseCharacterCharXForRag(file: File | Blob): Promise<RagCardPayload | null> {
+    const { cardJsonText, moduleData, zipAssetNames } = await extractCharXMetaOnly(file);
+    if (!cardJsonText) return null;
+
+    let parsedJson: unknown;
+    try {
+        parsedJson = JSON.parse(cardJsonText);
+    } catch {
+        return null;
+    }
+
+    if (!isPlainRecord(parsedJson)) return null;
+
+    let moduleAssets: [string, string, string][] = [];
+    if (moduleData) {
+        try {
+            moduleAssets = mergeModuleIntoCardData(parsedJson, moduleData, true);
+        } catch {
+            moduleAssets = [];
+        }
+    }
+
+    const characterData = normalizeCharacterData(parsedJson);
+    const metaAssets = extractAssetMetadataFromRawCard(parsedJson, zipAssetNames, moduleAssets);
+    return toRagCardPayload(characterData, metaAssets);
+}
+
+function decodePngJsonChunk(base64Data: string): Record<string, unknown> | null {
+    try {
+        if (base64Data.startsWith('{')) {
+            const parsed: unknown = JSON.parse(base64Data);
+            return isPlainRecord(parsed) ? parsed : null;
+        }
+        let cleanBase64 = base64Data.replace(/[^A-Za-z0-9+/=]/g, '');
+        if (cleanBase64.length % 4 !== 0) {
+            cleanBase64 += '='.repeat(4 - (cleanBase64.length % 4));
+        }
+        const decodedBytes = Uint8Array.from(atob(cleanBase64), (c) => c.charCodeAt(0));
+        const decodedText = new TextDecoder('utf-8', { fatal: false })
+            .decode(decodedBytes)
+            .replace(/\0/g, '');
+        const start = decodedText.indexOf('{');
+        const end = decodedText.lastIndexOf('}');
+        if (start === -1 || end < start) return null;
+        const parsed: unknown = JSON.parse(decodedText.slice(start, end + 1));
+        return isPlainRecord(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function deepMergeRecords(
+    target: Record<string, unknown>,
+    source: Record<string, unknown>
+): Record<string, unknown> {
+    const result: Record<string, unknown> = { ...target };
+    for (const key of Object.keys(source)) {
+        const sv = source[key];
+        const tv = target[key];
+        if (sv === null || sv === undefined || sv === '') continue;
+        if (Array.isArray(sv) && sv.length === 0) continue;
+        if (tv === null || tv === undefined || tv === '') {
+            result[key] = sv;
+            continue;
+        }
+        if (isPlainRecord(sv) && isPlainRecord(tv)) {
+            result[key] = deepMergeRecords(tv, sv);
+        }
+    }
+    return result;
+}
+
+export async function parseCharacterPngForRag(file: File | Blob): Promise<RagCardPayload | null> {
+    const arrayBuffer = await file.arrayBuffer();
+    const data = new Uint8Array(arrayBuffer);
+
+    let readedChara = '';
+    let readedCCv3 = '';
+    let pos = 8;
+
+    while (pos + 12 <= data.length) {
+        const length =
+            ((data[pos]! << 24) |
+                (data[pos + 1]! << 16) |
+                (data[pos + 2]! << 8) |
+                data[pos + 3]!) >>>
+            0;
+        const type = new TextDecoder().decode(data.subarray(pos + 4, pos + 8));
+        if (type === 'IEND') break;
+
+        const chunkEnd = Math.min(data.length, pos + 8 + length);
+        const chunkData = data.subarray(pos + 8, chunkEnd);
+
+        if (type === 'tEXt' || type === 'zTXt') {
+            let key = '';
+            let value = '';
+            const maxKeySearch = Math.min(80, chunkData.length);
+            for (let i = 0; i < maxKeySearch; i++) {
+                if (chunkData[i] === 0) {
+                    key = new TextDecoder().decode(chunkData.subarray(0, i));
+                    if (key === 'chara' || key === 'ccv3') {
+                        if (type === 'tEXt') {
+                            value = new TextDecoder().decode(chunkData.subarray(i + 1));
+                        } else {
+                            try {
+                                const decompressed = decompressSync(chunkData.subarray(i + 2));
+                                value = new TextDecoder().decode(decompressed);
+                            } catch {
+                                value = '';
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            if (key === 'chara' && value.length < 5 * 1024 * 1024) readedChara = value;
+            else if (key === 'ccv3' && value.length < 5 * 1024 * 1024) readedCCv3 = value;
+        }
+
+        pos += length + 12;
+    }
+
+    if (!readedChara && !readedCCv3) return null;
+
+    const ccv3Json = readedCCv3 ? decodePngJsonChunk(readedCCv3) : null;
+    const charaJson = readedChara ? decodePngJsonChunk(readedChara) : null;
+    if (!ccv3Json && !charaJson) return null;
+
+    const mergedJson =
+        ccv3Json && charaJson ? deepMergeRecords(ccv3Json, charaJson) : (ccv3Json ?? charaJson)!;
+
+    const characterData = normalizeCharacterData(mergedJson);
+    const metaAssets = extractAssetMetadataFromRawCard(mergedJson, [], []);
+    return toRagCardPayload(characterData, metaAssets);
+}
+
+const FLAT_RAG_KEYS = [
+    'regex_scripts',
+    'trigger_scripts',
+    'triggerscript_raw',
+    'lore_entries',
+    'background_embedding',
+    'default_variables',
+    'global_note_replacement',
+    'character_name',
+    'system_prompt',
+    'depth_prompt_text',
+    'additional_text',
+];
+
+function sanitizeFlatAssets(rawAssets: unknown): RagAssetMetadata[] {
+    if (!Array.isArray(rawAssets)) return [];
+    const out: RagAssetMetadata[] = [];
+    const seen = new Set<string>();
+
+    for (const item of rawAssets.slice(0, MAX_RAG_ASSETS)) {
+        let key = '';
+        let value = '';
+        let ext = '';
+
+        if (Array.isArray(item)) {
+            key = typeof item[0] === 'string' ? item[0].trim() : '';
+            value = key;
+            ext = typeof item[2] === 'string' ? item[2].trim() : '';
+        } else if (isPlainRecord(item)) {
+            const rawKey = typeof item.key === 'string' ? item.key.trim() : '';
+            const rawVal = typeof item.value === 'string' ? item.value.trim() : '';
+            const safeVal = rawVal && !rawVal.startsWith('data:') ? rawVal : rawKey;
+            key = rawKey || safeVal;
+            value = safeVal || key;
+            ext =
+                (typeof item.extension === 'string' ? item.extension.trim() : '') ||
+                extFromMime(typeof item.mimeType === 'string' ? item.mimeType : undefined);
+        }
+
+        if (!key) continue;
+        const dedupe = key.toLowerCase();
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        out.push({
+            key,
+            value: value || key,
+            extension: ext.replace(/^\./, '').toLowerCase() || extractExt(value || key),
+        });
+    }
+
+    return out;
+}
+
+export function parseCharacterJsonObjectForRag(json: unknown): RagCardPayload | null {
+    if (!isPlainRecord(json)) return null;
+
+    let cardData: Record<string, unknown> = json;
+    if (Array.isArray(json.files)) {
+        for (const fileItem of json.files) {
+            if (isPlainRecord(fileItem) && isPlainRecord(fileItem.contentParsed)) {
+                const parsed = fileItem.contentParsed;
+                if (
+                    (typeof parsed.spec === 'string' && parsed.spec.toLowerCase().includes('chara_card')) ||
+                    isPlainRecord(parsed.data) ||
+                    typeof parsed.name === 'string'
+                ) {
+                    cardData = parsed;
+                    break;
+                }
+            }
+        }
+    }
+
+    const hasSpec =
+        typeof cardData.spec === 'string' && cardData.spec.toLowerCase().includes('chara_card');
+    const isJanitor =
+        isPlainRecord(cardData.metadata) &&
+        isPlainRecord(cardData.metadata.tool) &&
+        cardData.metadata.tool.name === 'Janitor-S';
+    const hasFlatScripts = FLAT_RAG_KEYS.some((k) => cardData[k] !== undefined);
+
+    if (hasFlatScripts && !hasSpec && !isPlainRecord(cardData.data)) {
+        const cleanedCopy: Record<string, unknown> = { ...cardData };
+        delete cleanedCopy.character_image_base64;
+        delete cleanedCopy.base64;
+        delete cleanedCopy.imageDataUrl;
+        delete cleanedCopy.dataUrl;
+        delete cleanedCopy.asset_base64;
+
+        const metaAssets = sanitizeFlatAssets(cleanedCopy.additional_assets);
+        if (metaAssets.length > 0) {
+            cleanedCopy.additional_assets = metaAssets;
+        } else {
+            delete cleanedCopy.additional_assets;
+        }
+
+        const resolvedName = String(
+            cleanedCopy.character_name || cleanedCopy.name || cleanedCopy.nickname || ''
+        ).trim();
+        if (!resolvedName && !hasFlatScripts) return null;
+
+        cleanedCopy.name = resolvedName || 'Unnamed character';
+        cleanedCopy.character_name = resolvedName || 'Unnamed character';
+        return cleanedCopy as unknown as RagCardPayload;
+    }
+
+    // Handle unwrapped v2/v3 character object containing extensions/character_book directly
+    const normalizedInput =
+        !hasSpec &&
+        !isPlainRecord(cardData.data) &&
+        !isJanitor &&
+        (isPlainRecord(cardData.extensions) || isPlainRecord(cardData.character_book))
+            ? { spec: 'chara_card_v3', data: cardData }
+            : cardData;
+
+    const characterData = normalizeCharacterData(normalizedInput);
+    const metaAssets = extractAssetMetadataFromRawCard(normalizedInput, [], []);
+    return toRagCardPayload(characterData, metaAssets);
+}
+
+export async function parseCharacterForRag(file: File): Promise<RagCardPayload | null> {
+    const fileName = file.name.toLowerCase();
+    if (fileName.endsWith('.charx')) {
+        return parseCharacterCharXForRag(file);
+    }
+    if (file.type === 'application/json' || fileName.endsWith('.json')) {
+        const text = await file.text();
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(text);
+        } catch {
+            throw new Error('Invalid JSON file');
+        }
+        return parseCharacterJsonObjectForRag(parsed);
+    }
+    return parseCharacterPngForRag(file);
 }

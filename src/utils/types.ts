@@ -25,6 +25,7 @@ export interface RegexScript {
     outPattern: string;
     flags?: string;
     customFlag?: boolean;
+    isEnabled?: boolean;
 }
 
 export interface TriggerCondition {

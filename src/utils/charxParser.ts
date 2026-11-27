@@ -132,14 +132,17 @@ function mapRegexScript(script: any): RegexScript | RegexScript[] {
         return data.map((r: any) => {
             const inPat = getValueCaseInsensitive(r, ['in', 'findRegex', 'regex', 'pattern', 'key', 'inPattern']) || '';
             const flagValue = getValueCaseInsensitive(r, ['flags', 'flag']) || undefined;
+            const mappedMod = (mapRegexType(getValueCaseInsensitive(r, ['type', 'modificationType'])) || 'modify_output') as string;
+            const rawEnabled = getValueCaseInsensitive(r, ['isEnabled', 'is_enabled', 'enabled']);
             return {
                 id: crypto.randomUUID(),
                 name: getValueCaseInsensitive(r, ['comment', 'name', 'label', 'scriptName']) || 'Unnamed Script',
-                modificationType: (mapRegexType(getValueCaseInsensitive(r, ['type', 'modificationType'])) || 'modify_output') as any,
+                modificationType: mappedMod,
                 inPattern: inPat,
                 outPattern: getValueCaseInsensitive(r, ['out', 'replaceString', 'replacement', 'replace', 'outPattern']) || '',
                 flags: flagValue,
                 customFlag: getValueCaseInsensitive(r, ['ableFlag', 'customFlag']) || !!flagValue,
+                isEnabled: typeof rawEnabled === 'boolean' ? rawEnabled : mappedMod !== 'disabled',
             };
         });
     }
@@ -150,17 +153,20 @@ function mapRegexScript(script: any): RegexScript | RegexScript[] {
     const modType = getValueCaseInsensitive(script, 'modificationType');
     const inPatStandard = getValueCaseInsensitive(script, ['findRegex', 'in', 'inPattern', 'regex', 'pattern', 'key']) || '';
     const flagValueStd = getValueCaseInsensitive(script, ['flags', 'flag']) || undefined;
+    const resolvedModType = ((placement ? mapRegexType(placement) : undefined) ||
+        (sType ? mapRegexType(sType) : undefined) ||
+        modType || 'modify_output') as string;
+    const rawEnabledStd = getValueCaseInsensitive(script, ['isEnabled', 'is_enabled', 'enabled']);
 
     return {
         id: script.id || crypto.randomUUID(),
         name: getValueCaseInsensitive(script, ['name', 'scriptName', 'comment', 'label']) || 'Unnamed Script',
-        modificationType: ((placement ? mapRegexType(placement) : undefined) ||
-            (sType ? mapRegexType(sType) : undefined) ||
-            modType || 'modify_output') as any,
+        modificationType: resolvedModType,
         inPattern: inPatStandard,
         outPattern: getValueCaseInsensitive(script, ['replaceString', 'out', 'outPattern', 'replacement', 'replace']) || '',
         flags: flagValueStd,
         customFlag: getValueCaseInsensitive(script, ['ableFlag', 'customFlag']) || !!flagValueStd,
+        isEnabled: typeof rawEnabledStd === 'boolean' ? rawEnabledStd : resolvedModType !== 'disabled',
     };
 }
 
@@ -434,7 +440,7 @@ function getFileExtension(name: string): string {
  * Uses fflate's Unzip + UnzipInflate which supports more compression methods
  * than unzipSync. Assets are kept in memory as base64 (no IndexedDB).
  */
-async function streamParseCharX(file: File): Promise<{
+async function streamParseCharX(file: File | Blob): Promise<{
     cardJsonText: string | null;
     moduleData: Uint8Array | null;
     assets: ExtractedAsset[];
@@ -521,7 +527,7 @@ async function streamParseCharX(file: File): Promise<{
     });
 }
 
-export async function parseCharacterCHARX(file: File): Promise<CharacterData | null> {
+export async function parseCharacterCHARX(file: File | Blob): Promise<CharacterData | null> {
     try {
         // Use streaming fflate.Unzip for better compression method support
         const { cardJsonText, moduleData, assets, lastImageAssetId } =
@@ -836,16 +842,18 @@ export async function parseCharacterPNG(file: File): Promise<CharacterData | nul
 
 // ─── JSON Parser ───
 
-export async function parseCharacterJSON(file: File): Promise<CharacterData | null> {
+export function parseCharacterJSONObject(json: unknown): CharacterData | null {
     try {
-        const text = await file.text();
-        const json = JSON.parse(text);
-        let cardData = json;
-        if (json.files && Array.isArray(json.files) && json.files.length > 0) {
-            for (const fileItem of json.files) {
-                if (fileItem.contentParsed) {
-                    const parsed = fileItem.contentParsed;
-                    if (parsed.spec?.toLowerCase?.().includes('chara_card') || parsed.data?.name || parsed.name) {
+        if (!json || typeof json !== 'object') return null;
+        const root = json as Record<string, unknown>;
+        let cardData: unknown = root;
+        if (Array.isArray(root.files) && root.files.length > 0) {
+            for (const fileItem of root.files) {
+                if (fileItem && typeof fileItem === 'object' && 'contentParsed' in fileItem && fileItem.contentParsed) {
+                    const parsed = fileItem.contentParsed as Record<string, unknown>;
+                    const spec = typeof parsed.spec === 'string' ? parsed.spec.toLowerCase() : '';
+                    const dataObj = parsed.data && typeof parsed.data === 'object' ? (parsed.data as Record<string, unknown>) : null;
+                    if (spec.includes('chara_card') || Boolean(dataObj?.name) || Boolean(parsed.name)) {
                         cardData = parsed;
                         break;
                     }
@@ -853,17 +861,93 @@ export async function parseCharacterJSON(file: File): Promise<CharacterData | nu
             }
         }
         return normalizeCharacterData(cardData);
-    } catch (e) {
-
+    } catch {
         return null;
     }
 }
 
-// ─── Main Entry ───
+export async function parseCharacterJSON(file: File): Promise<CharacterData | null> {
+    try {
+        const text = await file.text();
+        const json = JSON.parse(text);
+        return parseCharacterJSONObject(json);
+    } catch {
+        return null;
+    }
+}
+
+export async function parseCharacterZIP(file: File | Blob): Promise<CharacterData | null> {
+    try {
+        const buf = await file.arrayBuffer();
+        const extracted = unzipSync(new Uint8Array(buf));
+
+        const cardEntry = extracted['card.json'];
+        if (cardEntry) {
+            const parsedCard = JSON.parse(new TextDecoder().decode(cardEntry));
+            if (parsedCard?.spec || parsedCard?.data) {
+                return parseCharacterCHARX(file);
+            }
+            const pngEntry = extracted['card.png'];
+            const imageDataUrl = pngEntry
+                ? arrayBufferToBase64DataUrl(pngEntry.buffer, 'image/png')
+                : undefined;
+
+            const result: CharacterData = {
+                ...(parsedCard as CharacterData),
+                character_image_base64:
+                    parsedCard.character_image_base64 === '__see_card_png__'
+                        ? imageDataUrl
+                        : parsedCard.character_image_base64 || imageDataUrl,
+            };
+            return result;
+        }
+
+        const skizoEntry = extracted['character.json'];
+        if (skizoEntry) {
+            const exportObj = JSON.parse(new TextDecoder().decode(skizoEntry));
+            const charData = exportObj?.character?.data || exportObj?.data || exportObj;
+            if (charData && typeof charData === 'object') {
+                return {
+                    name: charData.character_name ?? charData.name ?? '',
+                    bio_character: charData.character_bio ?? charData.bio_character ?? '',
+                    personality: charData.character_personality ?? charData.personality ?? '',
+                    scenario: charData.character_scenario ?? charData.scenario ?? '',
+                    initial_message: charData.character_initial_message ?? charData.initial_message ?? '',
+                    message_example: charData.character_message_example ?? charData.message_example ?? '',
+                    character_image_base64: charData.character_image ?? undefined,
+                    background_embedding: charData.background_embedding ?? undefined,
+                    global_note_replacement: charData.global_note_replacement ?? undefined,
+                    regex_scripts: charData.regex_scripts ?? undefined,
+                    lore_entries: charData.lore_entries ?? undefined,
+                    alternate_greetings: charData.alternate_greetings ?? undefined,
+                    default_variables: charData.default_variables ?? undefined,
+                    trigger_scripts: charData.triggerscript_raw ?? charData.trigger_scripts ?? undefined,
+                    creator: charData.creator ?? undefined,
+                    character_version: charData.character_version ?? undefined,
+                    nickname: charData.nickname ?? undefined,
+                    depth_prompt_depth: charData.depth_prompt_depth ?? undefined,
+                    depth_prompt_text: charData.depth_prompt_text ?? undefined,
+                    translator_note: charData.translator_note ?? undefined,
+                    system_prompt: charData.system_prompt ?? undefined,
+                    additional_text: charData.additional_text ?? undefined,
+                    low_level_access: charData.low_level_access ?? undefined,
+                    hide_chat_icon: charData.hide_chat_icon ?? undefined,
+                    utility_bot: charData.utility_bot ?? undefined,
+                    escape_output: charData.escape_output ?? undefined,
+                };
+            }
+        }
+
+        return parseCharacterCHARX(file);
+    } catch {
+        return parseCharacterCHARX(file);
+    }
+}
 
 export async function parseCharacterFile(file: File): Promise<CharacterData | null> {
     const fileName = file.name.toLowerCase();
     if (fileName.endsWith('.charx')) return parseCharacterCHARX(file);
+    if (fileName.endsWith('.zip')) return parseCharacterZIP(file);
     if (file.type === 'application/json' || fileName.endsWith('.json')) return parseCharacterJSON(file);
     return parseCharacterPNG(file);
 }

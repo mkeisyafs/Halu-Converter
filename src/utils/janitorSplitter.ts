@@ -327,16 +327,22 @@ export function buildCharaCardV2(char: CharacterData): object {
     case_sensitive: false,
     constant: le.always_active || false,
     selective: le.selective || false,
+    use_regex: le.use_regex || false,
   }));
 
   const regexScripts = (char.regex_scripts || []).map((rs) => ({
     id: rs.id,
     name: rs.name,
-    modification_type: rs.modificationType || 'modify_output',
+    modificationType: rs.modificationType || 'modify_display',
+    modification_type: rs.modificationType || 'modify_display',
+    inPattern: rs.inPattern,
     in_pattern: rs.inPattern,
+    outPattern: rs.outPattern,
     out_pattern: rs.outPattern,
     flags: rs.flags || '',
-    is_enabled: true,
+    customFlag: rs.customFlag ?? Boolean(rs.flags),
+    isEnabled: rs.isEnabled ?? rs.modificationType !== 'disabled',
+    is_enabled: rs.isEnabled ?? rs.modificationType !== 'disabled',
   }));
 
   return {
@@ -349,11 +355,15 @@ export function buildCharaCardV2(char: CharacterData): object {
       scenario: char.scenario,
       first_mes: char.initial_message,
       mes_example: char.message_example,
+      alternate_greetings: char.alternate_greetings || [],
+      system_prompt: char.system_prompt || '',
+      post_history_instructions: char.global_note_replacement || '',
       creator: char.creator || 'Halu-Converter',
       character_version: char.character_version || '1.0.0',
+      nickname: char.nickname,
       character_book: bookEntries.length > 0 ? {
         name: `${char.name} Lorebook`,
-        description: `Auto-extracted lorebook for ${char.name}`,
+        description: `Lorebook for ${char.name}`,
         scan_depth: 100,
         token_budget: 2048,
         recursive_scanning: false,
@@ -361,6 +371,25 @@ export function buildCharaCardV2(char: CharacterData): object {
       } : undefined,
       extensions: {
         regex_scripts: regexScripts.length > 0 ? regexScripts : undefined,
+        depth_prompt:
+          char.depth_prompt_text || char.depth_prompt_depth !== undefined
+            ? {
+                depth: char.depth_prompt_depth ?? 0,
+                prompt: char.depth_prompt_text ?? '',
+              }
+            : undefined,
+        risuai: {
+          backgroundHTML: char.background_embedding,
+          defaultVariables: char.default_variables,
+          triggerscript: char.trigger_scripts,
+          translatorNote: char.translator_note,
+          systemPrompt: char.system_prompt,
+          additionalText: char.additional_text,
+          lowLevelAccess: char.low_level_access,
+          hideChatIcon: char.hide_chat_icon,
+          utilityBot: char.utility_bot,
+          escapeOutput: char.escape_output,
+        },
       },
     },
   };
